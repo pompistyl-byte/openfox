@@ -373,6 +373,34 @@ describe('agentLoop integration', () => {
     expect(truncatedEvents.length).toBeGreaterThanOrEqual(1)
   })
 
+  it('nudges a sub-agent for return_value when truncation retries are exhausted', async () => {
+    const append = vi.fn()
+
+    ;(consumeStreamGenerator as any).mockResolvedValue(
+      makeStreamResult({ finishReason: 'length', toolCalls: [], usage: { promptTokens: 100, completionTokens: 50 } }),
+    )
+
+    await runTopLevelAgentLoop(
+      makeConfig({ append, mode: 'verifier', requireReturnValue: true, breakOnReturnValue: true }),
+      turnMetrics,
+    )
+
+    // 3 truncation retries + exhausted round + 2 wrap-up nudges + final round
+    expect(consumeStreamGenerator).toHaveBeenCalledTimes(6)
+    // The wrap-up nudge asks for a (partial) verdict instead of ending silently
+    const wrapUp = append.mock.calls.filter(
+      (args: unknown[]) =>
+        (args[0] as any).type === 'message.start' &&
+        String((args[0] as any).data?.content ?? '').includes('Wrap up NOW'),
+    )
+    expect(wrapUp.length).toBe(2)
+    // After the nudge budget is spent, the turn still ends as truncated
+    const truncatedEvents = append.mock.calls.filter(
+      (args: unknown[]) => (args[0] as any).type === 'chat.done' && (args[0] as any).data?.reason === 'truncated',
+    )
+    expect(truncatedEvents.length).toBe(1)
+  })
+
   it('breaks loop immediately when step_done is called', async () => {
     const append = vi.fn()
     const toolCall: ToolCall = { id: 'call-1', name: 'step_done', arguments: {} }

@@ -710,7 +710,7 @@ export async function runTopLevelAgentLoop(
           createMessageStartEvent(
             continueMsgId,
             'user',
-            'Continue your previous response exactly where you left off.',
+            'Output limit reached mid-response. STOP the analysis. Do not extend, repeat or re-derive your reasoning. Resume by emitting the next tool call now; if a decision is still pending, pick the safest option, state a one-line reason and move on.',
             {
               ...(currentWindowMessageOptions ?? {}),
               isSystemGenerated: true,
@@ -729,6 +729,32 @@ export async function runTopLevelAgentLoop(
             partial: true,
           }),
         )
+
+        // Long-reasoning models (thinkingLevel max) can burn every truncation
+        // retry inside their reasoning block and still end the turn with no
+        // verdict. A sub-agent that owes a return_value gets one wrap-up nudge
+        // before we really give up, so the caller always receives a (possibly
+        // partial) result instead of silently looping build <-> verify.
+        if (config.requireReturnValue && !returnValueContent && returnValueNudgeCount < 2) {
+          returnValueNudgeCount += 1
+          const wrapUpMsgId = crypto.randomUUID()
+          append(
+            createMessageStartEvent(
+              wrapUpMsgId,
+              'user',
+              'Output limit reached. Wrap up NOW: stop reasoning and keep it short. Update the statuses you already decided (session_metadata), then call return_value with a brief summary - partial is acceptable.',
+              {
+                ...(currentWindowMessageOptions ?? {}),
+                isSystemGenerated: true,
+                messageKind: 'correction',
+                ...subAgentTags(),
+              },
+            ),
+          )
+          append({ type: 'message.done', data: { messageId: wrapUpMsgId } })
+          continue
+        }
+
         append(createChatDoneEvent(assistantMsgId, 'truncated', stats, agentType))
         break
       }
