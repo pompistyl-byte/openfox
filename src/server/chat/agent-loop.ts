@@ -245,6 +245,19 @@ export async function runTopLevelAgentLoop(
   let compacting = config.initialCompacting ?? false
   let returnValueNudgeCount = 0
 
+  // Sub-agent turns get a wall-clock budget. A verifier (or any sub-agent) that
+  // keeps "investigating" without returning a verdict must be forced to wrap
+  // up: real case observed — a max-effort verifier ran 53 min / 78 LLM rounds /
+  // 177 tool calls without ever updating a criterion or calling return_value,
+  // and the turn never failed either, so neither the truncation nudge nor the
+  // executor guard could stop it. Soft budget: one wrap-up nudge. Hard budget:
+  // end the turn so the caller always gets a result (the sub-agent manager
+  // reports a missing verdict as 'failure' and the executor surfaces it).
+  const SUB_AGENT_SOFT_BUDGET_MS = 8 * 60_000
+  const SUB_AGENT_HARD_BUDGET_MS = 12 * 60_000
+  const subAgentStartedAt = config.subAgentMetadata ? Date.now() : 0
+  let subAgentBudgetNudged = false
+
   for (;;) {
     if (signal?.aborted) throw new Error('Aborted')
 
@@ -308,6 +321,52 @@ export async function runTopLevelAgentLoop(
 
     const toolRegistry = config.getToolRegistry()
     const currentWindowMessageOptions = getCurrentWindowMessageOptions(sessionId)
+
+    // Sub-agent wall-clock budget (see SUB_AGENT_* constants above). Checked at
+    // the top of every round, before any new LLM request is paid for, so an
+    // unbounded investigation cannot run for an hour.
+    if (config.subAgentMetadata && subAgentStartedAt > 0 && !returnValueContent) {
+      const elapsedMs = Date.now() - subAgentStartedAt
+      if (elapsedMs >= SUB_AGENT_HARD_BUDGET_MS) {
+        const budgetStats = turnMetrics.buildStats(statsIdentity, mode)
+        const budgetMsgId = crypto.randomUUID()
+        append(
+          createMessageStartEvent(
+            budgetMsgId,
+            'user',
+            `Sub-agent budget exhausted (${Math.round(elapsedMs / 60_000)} min). Ending the turn so the workflow can proceed; any missing verdict is surfaced to the caller.`,
+            {
+              ...(currentWindowMessageOptions ?? {}),
+              isSystemGenerated: true,
+              messageKind: 'correction',
+              ...subAgentTags(),
+            },
+          ),
+        )
+        append({ type: 'message.done', data: { messageId: budgetMsgId } })
+        append(createChatDoneEvent(budgetMsgId, 'truncated', budgetStats, agentType))
+        break
+      }
+      if (elapsedMs >= SUB_AGENT_SOFT_BUDGET_MS && !subAgentBudgetNudged) {
+        subAgentBudgetNudged = true
+        const budgetNudgeId = crypto.randomUUID()
+        append(
+          createMessageStartEvent(
+            budgetNudgeId,
+            'user',
+            'Sub-agent budget nearly exhausted. Do not start any new investigation. Update the criteria you can already decide with session_metadata, then call return_value NOW with your verdict - partial is acceptable.',
+            {
+              ...(currentWindowMessageOptions ?? {}),
+              isSystemGenerated: true,
+              messageKind: 'correction',
+              ...subAgentTags(),
+            },
+          ),
+        )
+        append({ type: 'message.done', data: { messageId: budgetNudgeId } })
+        continue
+      }
+    }
 
     // ---- LLM round with automatic failure retry ----
     // Case 1: a request fails before any content → retry the same request with
